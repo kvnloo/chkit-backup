@@ -1,5 +1,14 @@
 # chkit
 
+## 0.2.0-beta.24
+
+### Patch Changes
+
+- acdd9b4: `chkit migrate` lists and asks about each destructive statement once, under its own name. A `-- operation:` marker left over from a commented-out or moved statement no longer repeats, renames or hides the next `DROP`.
+- 38d3f91: chkit reads a no-break space, a zero-width space and the other Unicode spaces ClickHouse accepts as spaces, so `chkit migrate` no longer runs a `DROP` with one between its keywords without asking. A partly applied migration with one of them in a statement that already ran now stops with `statement_split_changed`; finish it with the release that started it.
+- 492d40e: `chkit migrate` asks for approval when the `-- operation:` marker of a destructive statement has a mistyped risk, or when the statement drops more than the marker names, such as `DROP TABLE a, b`. It lists every table such a `DROP` names.
+- Updated dependencies: `@chkit/core@0.2.0-beta.24`, `@chkit/clickhouse@0.2.0-beta.24`, `@chkit/codegen@0.2.0-beta.24`
+
 ## 0.2.0-beta.23
 
 ### Patch Changes
