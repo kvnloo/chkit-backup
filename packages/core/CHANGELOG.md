@@ -1,5 +1,11 @@
 # @chkit/core
 
+## 0.2.0-beta.26
+
+### Patch Changes
+
+- b0ff549: Use the `sql` tag to compose schema SQL with escaped literal values and `sql.id` for quoted identifiers. Views and materialized views accept fragments directly in `as`.
+
 ## 0.2.0-beta.25
 
 ## 0.2.0-beta.24
