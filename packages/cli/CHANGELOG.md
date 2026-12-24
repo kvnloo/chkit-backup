@@ -1,5 +1,26 @@
 # chkit
 
+## 0.2.0-beta.26
+
+### Patch Changes
+
+- 1287a43: Set `createMode: 'strict'` to fail on a name collision or use `'orReplace'` on ordinary views to create and update them in one statement. The TypeScript CLI checks the live target before replacing a view.
+- b57d175: Use `database()` to declare an empty database or specify its engine in TypeScript. Schema objects accept a database reference anywhere they take a database name, and removing a declaration warns without dropping the database.
+- 1662765: `chkit drift` and `chkit check` no longer report drift when ClickHouse omits `DELETE` from a single TTL expiry rule or stores a column type alias such as `BIGINT` as `Int64`.
+- 29589cf: `chkit generate` now preserves existing rows when appending a new column without a default to a compatible MergeTree sorting key with an unchanged primary key.
+- 354c910: `chkit migrate` now warns when pending manual SQL may cause schema drift. Previews and apply results include the file and statement number, also available in `--json` as `schemaWarnings`.
+- 5b04054: `chkit drift` and `chkit check` no longer report false changes when a parameterized view without `UNION ALL` uses a scalar `WITH` alias in `IN` or `NOT IN` in the same `SELECT`.
+- 451575a: `chkit drift` and `chkit check` no longer report drift when ClickHouse reformats an index-only projection or uses an equivalent escape such as `\t` for `\x09`.
+- b0ff549: `pull` and `drift` now preserve whitespace inside quoted names and literals in view queries and table expressions, including both forms of projection. Replaying older migrations can still restore the collapsed spacing.
+
+  - Breaking: If an older pull lost spacing and every target is already correct, [review a fresh pull](https://chkit.obsessiondb.com/plugins/pull/#repair-whitespace-after-an-older-pull) and run `chkit snapshot rebuild`. Generating a migration can drop a table.
+
+- e254290: Declare a MergeTree sampling key with `sampleBy` in TypeScript and change or remove it in place. Pull preserves the key and drift reports missing, changed or undeclared keys.
+
+  - Breaking: By default, `chkit check` now fails on undeclared live sampling keys. Add `sampleBy` to those tables, then generate and apply the migration. Projects sharing snapshots with chkit-py must keep `sampleBy` out of the shared snapshot.
+
+- Updated dependencies: `@chkit/core@0.2.0-beta.26`, `@chkit/clickhouse@0.2.0-beta.26`, `@chkit/codegen@0.2.0-beta.26`
+
 ## 0.2.0-beta.25
 
 ### Patch Changes
