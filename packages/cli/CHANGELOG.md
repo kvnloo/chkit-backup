@@ -1,5 +1,12 @@
 # chkit
 
+## 0.2.0-beta.27
+
+### Patch Changes
+
+- 6e6bb64: `generate` changes a materialized view's query in place with `ALTER TABLE ... MODIFY QUERY`, so rows inserted during `migrate` still reach its target. It still recreates the view when the change could fail or read another table, such as when a query omits a database name. A query with an output column its target lacks now stops the migration, which needs `SHOW COLUMNS` on the view and its target.
+- Updated dependencies: `@chkit/core@0.2.0-beta.27`, `@chkit/clickhouse@0.2.0-beta.27`, `@chkit/codegen@0.2.0-beta.27`
+
 ## 0.2.0-beta.26
 
 ### Patch Changes

@@ -165,6 +165,7 @@
     "migration-data-copy-warnings",
     "migration-dependency-order",
     "modify-multi-breaker-cycles",
+    "mv-modify-query",
     "native-sync-readers",
     "nullable-low-cardinality",
     "nullable-query-backfill-regressions",
