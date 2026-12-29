@@ -95,6 +95,7 @@
     "cutover-type-check-profile-settings",
     "cutover-undeclared-primary-key",
     "cutover-verify-old-clickhouse",
+    "cutover-view-counted-twice",
     "cycle-repair-query-words",
     "cycle-repair-shared-chain",
     "database-definitions",
