@@ -2,7 +2,6 @@ import { listViewDetails, stringLiteral, type ClickHouseExecutor, type ClickHous
 import {
   compareCodePoints,
   isTrivia,
-  listWritableColumns,
   quoteIdentifier,
   renderQualifiedName,
   tokenizeSQL,
@@ -145,7 +144,7 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
     })
   })
   const target = to && renderQualifiedName(to.database, to.name)
-  const columns = target ? await listWritableColumns(target, (sql) => db.query(sql, LIMITS)) : []
+  const columns = target ? (await db.query<{ name: string; type: string; default_type: string }>(`DESCRIBE TABLE ${target}`, LIMITS)).filter((column) => !/^(ALIAS|MATERIALIZED)$/.test(column.default_type)) : []
   const casts = outputs.flatMap(({ name, type }) => {
     const column = columns.find((candidate) => candidate.name === name)
     // An insert does not convert an EPHEMERAL column, and a refresh turns a bare NULL into the default.
@@ -153,21 +152,27 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
     // The cast an insert runs. materialize() hides a constant's value, so only the types count.
     return [{ sql: `_CAST(materialize(${quoteIdentifier(name)}), ${stringLiteral(column.type)})`, label: `${JSON.stringify(name)} (${type} does not convert to ${column.type})` }]
   })
-  const rejected: string[] = []
   // DESCRIBE accepts join keys without a common type, EXPLAIN does not. Its other errors can come from a
   // working view, such as a materialized view on a Kafka table, which a SELECT may not read.
-  await db.query(`EXPLAIN SELECT ${['*', ...casts.map((cast) => cast.sql)].join(', ')} FROM (${query})`, LIMITS).catch(async (failure: unknown) => {
-    if ([undefined, NO_COMMON_TYPE].includes(serverCode(failure))) throw failure
+  const explain = (sql: string[]) => db.query(`EXPLAIN SELECT ${['*', ...sql].join(', ')} FROM (${query})`, LIMITS).then(() => true, (error: unknown) => {
+    if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
+    return false
+  })
+  const rejected: string[] = []
+  if (!(await explain(casts.map((cast) => cast.sql))) && casts.length) {
     for (const { sql, label } of casts) {
       const refused = (join_use_nulls: 0 | 1) => db.query(`DESCRIBE (SELECT ${sql} FROM (${query}))`, { ...LIMITS, join_use_nulls }).then(() => false, (error: unknown) => {
         const code = serverCode(error)
         if (code === undefined || SERVER_CODES.has(code)) throw error
-        return NO_CAST_CODES.has(code)
+        // A user who may not change join_use_nulls inserts with the value that is left.
+        return code === SETTING_CONSTRAINT_VIOLATION || NO_CAST_CODES.has(code)
       })
       // join_use_nulls changes the type of an aggregate state, and the user who inserts can have the other value.
       if (await refused(0) && await refused(1)) rejected.push(label)
     }
-  })
+    // The failed cast can hide a join key error.
+    if (!rejected.length) await explain([])
+  }
   const missing = target ? outputs.filter(({ name }) => !columns.some((column) => column.name === name)).map(({ name }) => JSON.stringify(name)) : []
   return [
     missing.length ? `Its target ${target} has no column ${missing.join(', ')}: an insert loses the value, a refresh fails.` : '',

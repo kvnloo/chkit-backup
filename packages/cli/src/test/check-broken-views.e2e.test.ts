@@ -161,6 +161,12 @@ test('a healthy project passes without a check config for every kind of user', a
 
   await migrate(DAY_REMOVED)
   expect((await json(['check'], { user: capped, exitCode: 1 })).views.broken).toHaveLength(9)
+
+  // With join_use_nulls = 1 the cast of price_state fails first and hides the join key error.
+  await db.command(`DROP TABLE ${database}.events SYNC`)
+  await db.command(`CREATE TABLE ${database}.events (id String, amount String, price UInt64) ENGINE = MergeTree ORDER BY id`)
+  expect((await json(['check', '--only-views'], { user: nulls, exitCode: 1 })).views.broken)
+    .toContainEqual({ view: `${database}.price_state`, error: expect.stringContaining('common type') })
 }, 180_000)
 
 test('a project without views passes', async () => {
@@ -192,7 +198,7 @@ test('--only-views passes despite pending migrations and drift, and finds a targ
 }, 180_000)
 
 test('a materialized view is broken when no insert or refresh can convert its output to the target type', async () => {
-  const { database, run, json, generate } = await createProject(false)
+  const { database, run, json, generate, createUser } = await createProject(false)
   const refresh = { every: '1 YEAR', append: true }
   // The column's type in source and target, the source's new type, a value of it, and the refresh.
   const cases: Record<string, [string, string, string, object?]> = {
@@ -232,5 +238,8 @@ test('a materialized view is broken when no insert or refresh can convert its ou
   // A SELECT may not read a Kafka table, so EXPLAIN fails on this working view.
   await db.command(`DROP TABLE ${database}.nullable_source SYNC`)
   await db.command(`CREATE TABLE ${database}.nullable_source (id UInt64, v Nullable(UInt64)) ENGINE = Kafka('kafka:9092', '${database}', '${database}', 'JSONEachRow')`)
-  expect((await json(['check', '--only-views'], { exitCode: 1 })).views).toEqual({ checked: 11, broken: failing, notChecked: [] })
+  const locked = await createUser('locked', 'join_use_nulls = 0 MAX 0', [`SELECT, SHOW ON ${database}.*`])
+  for (const user of [undefined, locked]) {
+    expect((await json(['check', '--only-views'], { user, exitCode: 1 })).views).toEqual({ checked: 11, broken: failing, notChecked: [] })
+  }
 }, 180_000)
