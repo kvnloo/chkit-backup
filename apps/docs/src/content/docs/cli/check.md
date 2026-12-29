@@ -66,7 +66,7 @@ Known limits:
 
 - Errors that depend on the rows are not detected, such as a view that still converts a column to a number after the column became a `String`. Neither is a `WITH FILL` or `RANGE` window that does not support a column's new type.
 - Some outputs that a target cannot store are not detected: one for an `EPHEMERAL` column, a bare `NULL`, a `Nullable(String)` that a refresh writes into an `Array`, one that fits with only one value of `join_use_nulls` while the insert or refresh uses the other, and any output of a view with a subquery that fails when it is stopped early.
-- A working materialized view can be reported as broken when the user who inserts has a setting that changes the type of an output and the user who runs `check` does not. `check` accounts for `join_use_nulls`, unless its user may not change that setting.
+- A working materialized view can be reported as broken when the user who inserts, or the view's definer, has a setting that changes the type of an output and the user who runs `check` does not. `check` accounts for `join_use_nulls`, unless its user may not change that setting.
 - `--only-views` does not notice that a table has replaced a view of the same name. Drift does.
 - A view whose own `SETTINGS` raise both `max_rows_to_read` and `max_bytes_to_read` runs its subqueries in full.
 - Before ClickHouse 26.12, a working materialized view whose own `SETTINGS` contain `allow_experimental_analyzer = 0` is reported as broken. Remove that setting from the view, or set `check.failOnBrokenViews` to `false`.
