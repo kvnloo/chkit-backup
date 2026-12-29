@@ -165,8 +165,11 @@ test('a healthy project passes without a check config for every kind of user', a
   // With join_use_nulls = 1 the cast of price_state fails first and hides the join key error.
   await db.command(`DROP TABLE ${database}.events SYNC`)
   await db.command(`CREATE TABLE ${database}.events (id String, amount String, price UInt64) ENGINE = MergeTree ORDER BY id`)
-  expect((await json(['check', '--only-views'], { user: nulls, exitCode: 1 })).views.broken)
-    .toContainEqual({ view: `${database}.price_state`, error: expect.stringContaining('common type') })
+  const noTarget = await createUser('no_target', '', [`SHOW TABLES ON ${database}.*`, ...['source', 'events', 'price_state'].map((name) => `SELECT, SHOW COLUMNS ON ${database}.${name}`)])
+  for (const user of [nulls, noTarget]) {
+    expect((await json(['check', '--only-views'], { user, exitCode: 1 })).views.broken)
+      .toContainEqual({ view: `${database}.price_state`, error: expect.stringContaining('common type') })
+  }
 }, 180_000)
 
 test('a project without views passes', async () => {

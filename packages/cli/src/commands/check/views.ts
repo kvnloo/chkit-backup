@@ -143,20 +143,24 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
       throw second
     })
   })
+  // DESCRIBE accepts join keys without a common type, EXPLAIN does not. Its other errors can come from a
+  // working view, such as a materialized view on a Kafka table, which a SELECT may not read.
+  const explain = (sql: string[]) => db.query(`EXPLAIN SELECT ${['*', ...sql].join(', ')} FROM (${query})`, LIMITS).then(() => true, (error: unknown) => {
+    if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
+    return false
+  })
   const target = to && renderQualifiedName(to.database, to.name)
-  const columns = target ? (await db.query<{ name: string; type: string; default_type: string }>(`DESCRIBE TABLE ${target}`, LIMITS)).filter((column) => !/^(ALIAS|MATERIALIZED)$/.test(column.default_type)) : []
+  const columns = target ? (await db.query<{ name: string; type: string; default_type: string }>(`DESCRIBE TABLE ${target}`, LIMITS).catch(async (error: unknown) => {
+    // A join key error counts without access to the target too.
+    await explain([])
+    throw error
+  })).filter((column) => !/^(ALIAS|MATERIALIZED)$/.test(column.default_type)) : []
   const casts = outputs.flatMap(({ name, type }) => {
     const column = columns.find((candidate) => candidate.name === name)
     // An insert does not convert an EPHEMERAL column, and a refresh turns a bare NULL into the default.
     if (!limited || !column || column.default_type === 'EPHEMERAL' || type === 'Nullable(Nothing)') return []
     // The cast an insert runs. materialize() hides a constant's value, so only the types count.
     return [{ sql: `_CAST(materialize(${quoteIdentifier(name)}), ${stringLiteral(column.type)})`, label: `${JSON.stringify(name)} (${type} does not convert to ${column.type})` }]
-  })
-  // DESCRIBE accepts join keys without a common type, EXPLAIN does not. Its other errors can come from a
-  // working view, such as a materialized view on a Kafka table, which a SELECT may not read.
-  const explain = (sql: string[]) => db.query(`EXPLAIN SELECT ${['*', ...sql].join(', ')} FROM (${query})`, LIMITS).then(() => true, (error: unknown) => {
-    if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
-    return false
   })
   const castError = (sql: string[], settings?: ClickHouseSettings) => db.query(`DESCRIBE (SELECT ${sql.join(', ')} FROM (${query}))`, { ...LIMITS, ...settings }).then(() => 0, (error: unknown) => {
     const code = serverCode(error)
