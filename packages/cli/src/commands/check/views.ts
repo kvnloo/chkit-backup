@@ -148,7 +148,7 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
   const casts = outputs.flatMap(({ name, type }) => {
     const column = columns.find((candidate) => candidate.name === name)
     // An insert does not convert an EPHEMERAL column, and a refresh turns a bare NULL into the default.
-    if (!limited || !column || column.type === type || column.default_type === 'EPHEMERAL' || type === 'Nullable(Nothing)') return []
+    if (!limited || !column || column.default_type === 'EPHEMERAL' || type === 'Nullable(Nothing)') return []
     // The cast an insert runs. materialize() hides a constant's value, so only the types count.
     return [{ sql: `_CAST(materialize(${quoteIdentifier(name)}), ${stringLiteral(column.type)})`, label: `${JSON.stringify(name)} (${type} does not convert to ${column.type})` }]
   })
@@ -158,17 +158,18 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
     if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
     return false
   })
+  const refused = (sql: string[], settings?: ClickHouseSettings) => db.query(`DESCRIBE (SELECT ${sql.join(', ')} FROM (${query}))`, { ...LIMITS, ...settings }).then(() => false, (error: unknown) => {
+    const code = serverCode(error)
+    if (code === undefined || SERVER_CODES.has(code)) throw error
+    // A user who may not change join_use_nulls inserts with the value that is left.
+    return code === SETTING_CONSTRAINT_VIOLATION || NO_CAST_CODES.has(code)
+  })
+  const all = casts.map((cast) => cast.sql)
   const rejected: string[] = []
-  if (!(await explain(casts.map((cast) => cast.sql))) && casts.length) {
-    for (const { sql, label } of casts) {
-      const refused = (join_use_nulls: 0 | 1) => db.query(`DESCRIBE (SELECT ${sql} FROM (${query}))`, { ...LIMITS, join_use_nulls }).then(() => false, (error: unknown) => {
-        const code = serverCode(error)
-        if (code === undefined || SERVER_CODES.has(code)) throw error
-        // A user who may not change join_use_nulls inserts with the value that is left.
-        return code === SETTING_CONSTRAINT_VIOLATION || NO_CAST_CODES.has(code)
-      })
-      // join_use_nulls changes the type of an aggregate state, and the user who inserts can have the other value.
-      if (await refused(0) && await refused(1)) rejected.push(label)
+  if (!(await explain(all)) && all.length) {
+    // join_use_nulls changes the type of an aggregate state, and the user who inserts can have the other value.
+    if (await refused(all, { join_use_nulls: 0 }) && await refused(all, { join_use_nulls: 1 })) {
+      for (const { sql, label } of casts) if (await refused([sql])) rejected.push(label)
     }
     // The failed cast can hide a join key error.
     if (!rejected.length) await explain([])

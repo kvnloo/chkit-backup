@@ -217,9 +217,12 @@ test('a materialized view is broken when no insert or refresh can convert its ou
   await generate(EVENTS, Object.entries(cases).map(([name, [type, , , schedule]]) => `
   t('${name}_source', [{ name: 'v', type: ${JSON.stringify(type)} }]),
   t('${name}_target', [{ name: 'v', type: ${JSON.stringify(type)} }]),
-  mv('${name}', 'SELECT id, v FROM ${database}.${name}_source', { to: { database, name: '${name}_target' }, refresh: ${JSON.stringify(schedule)} }),`).join(''))
+  mv('${name}', 'SELECT id, v FROM ${database}.${name}_source', { to: { database, name: '${name}_target' }, refresh: ${JSON.stringify(schedule)} }),`).join('') + `
+  t('pair', [{ name: 'a', type: 'UInt64' }, { name: 'b', type: 'UInt64', nullable: true }]),
+  t('pair_target', [{ name: 'a', type: 'AggregateFunction(sum, UInt64)' }, { name: 'b', type: 'AggregateFunction(sum, Nullable(UInt64))' }]),
+  mv('two_states', 'SELECT s.id AS id, sumState(p.a) AS a, sumState(p.b) AS b FROM ${database}.source AS s LEFT JOIN ${database}.pair AS p ON s.id = p.id GROUP BY id', { to: { database, name: 'pair_target' } }),`)
   await run(['migrate', '--apply'])
-  expect(await json(['check'])).toMatchObject({ ok: true, views: { checked: 11, broken: [] } })
+  expect(await json(['check'])).toMatchObject({ ok: true, views: { checked: 12, broken: [] } })
 
   const failing: { view: string; error: string }[] = []
   for (const [name, [type, changed, value, schedule]] of Object.entries(cases)) {
@@ -235,11 +238,19 @@ test('a materialized view is broken when no insert or refresh can convert its ou
   }
   expect(failing.map(({ view }) => view.split('.')[1])).toEqual(['array', 'enum_moved', 'map', 'refresh_array', 'state', 'tuple'])
 
+  // Now b does not fit with join_use_nulls = 0, and a not with 1.
+  await db.command(`DROP TABLE ${database}.pair SYNC`)
+  await db.command(`CREATE TABLE ${database}.pair (id UInt64, a UInt64, b UInt64) ENGINE = MergeTree ORDER BY id`)
+  for (const join_use_nulls of [0, 1] as const) {
+    await expect(db.command(`INSERT INTO ${database}.source SELECT 1`, { join_use_nulls })).rejects.toThrow('is not supported')
+  }
+  failing.push({ view: `${database}.two_states`, error: `Its target ${database}.pair_target cannot store column "b" (AggregateFunction(sum, UInt64) does not convert to AggregateFunction(sum, Nullable(UInt64))): every insert or refresh fails.` })
+
   // A SELECT may not read a Kafka table, so EXPLAIN fails on this working view.
   await db.command(`DROP TABLE ${database}.nullable_source SYNC`)
   await db.command(`CREATE TABLE ${database}.nullable_source (id UInt64, v Nullable(UInt64)) ENGINE = Kafka('kafka:9092', '${database}', '${database}', 'JSONEachRow')`)
   const locked = await createUser('locked', 'join_use_nulls = 0 MAX 0', [`SELECT, SHOW ON ${database}.*`])
   for (const user of [undefined, locked]) {
-    expect((await json(['check', '--only-views'], { user, exitCode: 1 })).views).toEqual({ checked: 11, broken: failing, notChecked: [] })
+    expect((await json(['check', '--only-views'], { user, exitCode: 1 })).views).toEqual({ checked: 12, broken: failing, notChecked: [] })
   }
 }, 180_000)
