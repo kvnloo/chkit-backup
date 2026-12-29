@@ -158,18 +158,17 @@ async function planQuery(db: ClickHouseExecutor, query: string, to?: { database:
     if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
     return false
   })
-  const refused = (sql: string[], settings?: ClickHouseSettings) => db.query(`DESCRIBE (SELECT ${sql.join(', ')} FROM (${query}))`, { ...LIMITS, ...settings }).then(() => false, (error: unknown) => {
+  const castError = (sql: string[], settings?: ClickHouseSettings) => db.query(`DESCRIBE (SELECT ${sql.join(', ')} FROM (${query}))`, { ...LIMITS, ...settings }).then(() => 0, (error: unknown) => {
     const code = serverCode(error)
     if (code === undefined || SERVER_CODES.has(code)) throw error
-    // A user who may not change join_use_nulls inserts with the value that is left.
-    return code === SETTING_CONSTRAINT_VIOLATION || NO_CAST_CODES.has(code)
+    return code
   })
   const all = casts.map((cast) => cast.sql)
   const rejected: string[] = []
   if (!(await explain(all)) && all.length) {
     // join_use_nulls changes the type of an aggregate state, and the user who inserts can have the other value.
-    if (await refused(all, { join_use_nulls: 0 }) && await refused(all, { join_use_nulls: 1 })) {
-      for (const { sql, label } of casts) if (await refused([sql])) rejected.push(label)
+    if (await castError(all, { join_use_nulls: 0 }) && await castError(all, { join_use_nulls: 1 })) {
+      for (const { sql, label } of casts) if (NO_CAST_CODES.has(await castError([sql]))) rejected.push(label)
     }
     // The failed cast can hide a join key error.
     if (!rejected.length) await explain([])
