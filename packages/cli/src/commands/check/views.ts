@@ -1,8 +1,9 @@
-import { listViewDetails, type ClickHouseExecutor, type ClickHouseSettings, type IntrospectedView } from '@chkit/clickhouse'
+import { listViewDetails, stringLiteral, type ClickHouseExecutor, type ClickHouseSettings, type IntrospectedView } from '@chkit/clickhouse'
 import {
   compareCodePoints,
   isTrivia,
   listWritableColumns,
+  quoteIdentifier,
   renderQualifiedName,
   tokenizeSQL,
   type SchemaDefinition,
@@ -28,6 +29,7 @@ const LIMITS: ClickHouseSettings = {
   // The query cache rejects any overflow mode but 'throw'.
   use_query_cache: 0,
   describe_include_subcolumns: 0,
+  print_pretty_type_names: 0,
 }
 const SETTINGS_LOCKED = 'Trying views needs a user who may change query settings (readonly = 2 is enough, readonly = 1 is not) and has allow_experimental_analyzer = 1.'
 
@@ -46,6 +48,8 @@ const SERVER_CODES: ReadonlySet<number> = new Set([86, 159, 160, 201, 202, 209, 
  * Known exception: a subquery that picks the table `merge()` reads or an aggregate function by name.
  */
 const CONCLUSIVE_CODES: ReadonlySet<number> = new Set([43, 46, 47, 181, NO_COMMON_TYPE, ACCESS_DENIED])
+/** How ClickHouse refuses a cast between two types whatever the value. */
+const NO_CAST_CODES: ReadonlySet<number> = new Set([43, 44, 48, 53, 70])
 
 /**
  * Tries every view and materialized view in `definitions` on the live server, without writing or refreshing any.
@@ -103,8 +107,7 @@ async function checkView(
   }
   try {
     // A materialized view's own SELECT only reads its target. ClickHouse stores the query with every name qualified.
-    const outputs = await planQuery(db, live?.kind === 'materialized_view' ? live.query : `SELECT * FROM ${view}`)
-    const error = live?.kind === 'materialized_view' && live.to ? await missingOutputs(db, outputs, live.to) : undefined
+    const error = live?.kind === 'materialized_view' ? await planQuery(db, live.query, live.to) : await planQuery(db, `SELECT * FROM ${view}`)
     result.checked++
     if (error) result.broken.push({ view: key, error })
   } catch (failure) {
@@ -123,12 +126,14 @@ async function checkView(
   }
 }
 
-/** Plans `query` and returns its output names. */
-async function planQuery(db: ClickHouseExecutor, query: string): Promise<string[]> {
-  const describe = (settings?: ClickHouseSettings) => db.query<{ name: string }>(`DESCRIBE (${query})`, settings)
+/** Plans `query` and returns why its output does not fit into the target `to`, if so. */
+async function planQuery(db: ClickHouseExecutor, query: string, to?: { database: string; name: string }): Promise<string | undefined> {
+  let limited = true
+  const describe = (settings?: ClickHouseSettings) => db.query<{ name: string; type: string }>(`DESCRIBE (${query})`, settings)
   const outputs = await describe(LIMITS).catch(async (first: unknown) => {
     const code = serverCode(first)
     if (code === undefined || SERVER_CODES.has(code) || CONCLUSIVE_CODES.has(code)) throw first
+    limited = false
     // A shortened subquery can fail on its own, so only the full query proves other errors.
     return describe({ max_execution_time: 60 }).catch((second: unknown) => {
       // A user capped below 60 seconds keeps their own limit.
@@ -139,19 +144,35 @@ async function planQuery(db: ClickHouseExecutor, query: string): Promise<string[
       throw second
     })
   })
+  const target = to && renderQualifiedName(to.database, to.name)
+  const columns = target ? await listWritableColumns(target, (sql) => db.query(sql, LIMITS)) : []
+  const casts = outputs.flatMap(({ name, type }) => {
+    const column = columns.find((candidate) => candidate.name === name)
+    // An insert does not convert an EPHEMERAL column, and a refresh turns a bare NULL into the default.
+    if (!limited || !column || column.type === type || column.default_type === 'EPHEMERAL' || type === 'Nullable(Nothing)') return []
+    // The cast an insert runs. materialize() hides a constant's value, so only the types count.
+    return [{ sql: `_CAST(materialize(${quoteIdentifier(name)}), ${stringLiteral(column.type)})`, label: `${JSON.stringify(name)} (${type} does not convert to ${column.type})` }]
+  })
+  const rejected: string[] = []
   // DESCRIBE accepts join keys without a common type, EXPLAIN does not. Its other errors can come from a
   // working view, such as a materialized view on a Kafka table, which a SELECT may not read.
-  await db.query(`EXPLAIN SELECT * FROM (${query})`, LIMITS).catch((error: unknown) => {
-    if ([undefined, NO_COMMON_TYPE].includes(serverCode(error))) throw error
+  await db.query(`EXPLAIN SELECT ${['*', ...casts.map((cast) => cast.sql)].join(', ')} FROM (${query})`, LIMITS).catch(async (failure: unknown) => {
+    if ([undefined, NO_COMMON_TYPE].includes(serverCode(failure))) throw failure
+    for (const { sql, label } of casts) {
+      const refused = (join_use_nulls: 0 | 1) => db.query(`DESCRIBE (SELECT ${sql} FROM (${query}))`, { ...LIMITS, join_use_nulls }).then(() => false, (error: unknown) => {
+        const code = serverCode(error)
+        if (code === undefined || SERVER_CODES.has(code)) throw error
+        return NO_CAST_CODES.has(code)
+      })
+      // join_use_nulls changes the type of an aggregate state, and the user who inserts can have the other value.
+      if (await refused(0) && await refused(1)) rejected.push(label)
+    }
   })
-  return outputs.map((column) => column.name)
-}
-
-async function missingOutputs(db: ClickHouseExecutor, outputs: string[], to: { database: string; name: string }): Promise<string | undefined> {
-  const target = renderQualifiedName(to.database, to.name)
-  const columns = await listWritableColumns(target, (sql) => db.query(sql))
-  const missing = outputs.filter((output) => !columns.includes(output)).map((output) => JSON.stringify(output))
-  return missing.length ? `Its target ${target} has no column ${missing.join(', ')}: an insert loses the value, a refresh fails.` : undefined
+  const missing = target ? outputs.filter(({ name }) => !columns.some((column) => column.name === name)).map(({ name }) => JSON.stringify(name)) : []
+  return [
+    missing.length ? `Its target ${target} has no column ${missing.join(', ')}: an insert loses the value, a refresh fails.` : '',
+    rejected.length ? `Its target ${target} cannot store column ${rejected.join(', ')}: every insert or refresh fails.` : '',
+  ].filter(Boolean).join(' ') || undefined
 }
 
 function hasParameters(query: string): boolean {

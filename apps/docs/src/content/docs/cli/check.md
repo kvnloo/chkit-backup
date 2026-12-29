@@ -49,6 +49,8 @@ A migration that removes or retypes a column can break a view that reads it. The
 
 For a materialized view, `check` plans the live query, not the snapshot's, and also fails when the `TO` target lacks one of its output columns: an insert loses the value, and a refresh fails. This includes a `SELECT *` view whose source gained a column: inserts still work, but current ClickHouse versions refuse to create the view again, for example in a new database.
 
+It also fails when ClickHouse cannot convert an output column to the target's type, whatever the value: an `Array` into a `UInt64`, or a `sumState` of a `UInt32` into an `AggregateFunction(sum, UInt64)`. Then every insert or refresh fails.
+
 Some views are listed as not checked:
 
 | Reason | Meaning | Fails the check |
@@ -62,7 +64,9 @@ Some views are listed as not checked:
 
 Known limits:
 
-- Errors that depend on the rows are not detected, such as a view that still converts a column to a number after the column became a `String`. Neither are output types that a target cannot store, or a `WITH FILL` or `RANGE` window that does not support a column's new type.
+- Errors that depend on the rows are not detected, such as a view that still converts a column to a number after the column became a `String`. Neither is a `WITH FILL` or `RANGE` window that does not support a column's new type.
+- Some outputs that a target cannot store are not detected: one for an `EPHEMERAL` column, a bare `NULL`, a `Nullable(String)` that a refresh writes into an `Array`, and any output of a view with a subquery that fails when it is stopped early.
+- A working materialized view can be reported as broken when the user who inserts has a setting that changes the type of an output and the user who runs `check` does not. `check` accounts for `join_use_nulls`.
 - `--only-views` does not notice that a table has replaced a view of the same name. Drift does.
 - A view whose own `SETTINGS` raise both `max_rows_to_read` and `max_bytes_to_read` runs its subqueries in full.
 - Before ClickHouse 26.12, a working materialized view whose own `SETTINGS` contain `allow_experimental_analyzer = 0` is reported as broken. Remove that setting from the view, or set `check.failOnBrokenViews` to `false`.

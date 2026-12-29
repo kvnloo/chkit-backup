@@ -51,6 +51,7 @@ export default schema(
   t('events', [${events}]),
   t('source', []),
   t('target', [{ name: 'label', type: 'String' }]),
+  t('states', [{ name: 'price', type: 'AggregateFunction(sum, UInt64)' }]),
   t('remote', [], '${other}'),
   ${views ? `v('ids', 'SELECT id FROM ${database}.events'),
   v('huge_scalar', 'SELECT id, (SELECT max(number) FROM numbers(1000000000000)) AS n FROM ${database}.events'),
@@ -66,6 +67,7 @@ export default schema(
   v('from_dictionary', "SELECT dictGet('${database}.labels_dict', 'label', id) AS label FROM ${database}.source"),
   mv('labels', "SELECT id, 'x' AS label FROM ${database}.source"),
   mv('labels_join', 'SELECT s.id AS id, toString(e.day) AS label FROM ${database}.source AS s INNER JOIN ${database}.events AS e ON s.id = e.id'),
+  mv('price_state', 'SELECT s.id AS id, sumState(e.price) AS price FROM ${database}.source AS s LEFT JOIN ${database}.events AS e ON s.id = e.id GROUP BY id', { to: { database, name: 'states' } }),
   mv('labels_refresh', "SELECT id, 'x' AS label FROM ${database}.ids", { refresh: { every: '1 YEAR', append: true } }),
   mv('secret_key', "SELECT id, hex(encrypt('aes-256-ecb', toString(id), '01234567890123456789012345678901')) AS label FROM ${database}.source"),
   mv('secret_remote', "SELECT id, 'x' AS label FROM remote('127.0.0.2:9000', ${database}.source, '${LOCAL_STACK_ENV.clickhouseUser}', '${LOCAL_STACK_ENV.clickhousePassword}')", { refresh: { every: '1 YEAR', append: true } }),` : ''}
@@ -104,15 +106,15 @@ test('without a check config, names exactly the views a migration broke, while d
   const before = await rows()
   await migrate(DAY_REMOVED)
 
-  const broken = ['all_events', 'days', 'days_chain', 'days_in', 'join_key', 'joined', 'labels_join', 'totals'].map((name) => ({
+  const broken = ['all_events', 'days', 'days_chain', 'days_in', 'join_key', 'joined', 'labels_join', 'price_state', 'totals'].map((name) => ({
     view: `${database}.${name}`,
-    error: expect.stringContaining(name === 'totals' ? 'String' : name === 'joined' ? 'Nullable' : name === 'join_key' ? 'common type' : 'day'),
+    error: expect.stringContaining(name === 'totals' ? 'String' : ['joined', 'price_state'].includes(name) ? 'Nullable' : name === 'join_key' ? 'common type' : 'day'),
   }))
-  const views = { checked: 14, broken, notChecked: [parameterized, ...hidden] }
+  const views = { checked: 15, broken, notChecked: [parameterized, ...hidden] }
   const failed = { ok: false, failedChecks: ['broken_views'], drifted: false, pendingCount: 0, policy: { failOnBrokenViews: true }, views }
   expect(await json(['check'], { exitCode: 1 })).toMatchObject(failed)
   const text = await run(['check'], { exitCode: 1 })
-  expect(text).toContain('Broken views: 8 (14 checked)\n')
+  expect(text).toContain('Broken views: 9 (15 checked)\n')
   expect(text).toContain(`Views not checked: 3\n- ${database}.by_id: parameterized\n- ${database}.secret_key: hidden_secret\n`)
 
   const off = { failOnBrokenViews: false }
@@ -133,18 +135,19 @@ test('a healthy project passes without a check config for every kind of user', a
   const all = [...basic, `SELECT ON ${other}.*`, `dictGet ON ${database}.*`]
   const capped = await createUser('capped', 'max_execution_time = 30 MAX 30', all)
   const cached = await createUser('cached', "use_query_cache = 1, query_cache_nondeterministic_function_handling = 'ignore', query_cache_system_table_handling = 'ignore'", all)
-  const healthy = { ok: true, failedChecks: [], drifted: false, views: { checked: 14, broken: [], notChecked: [parameterized, ...hidden] } }
-  for (const user of [undefined, capped, cached]) expect(await json(['check'], { user })).toMatchObject(healthy)
+  const nulls = await createUser('nulls', 'join_use_nulls = 1', all)
+  const healthy = { ok: true, failedChecks: [], drifted: false, views: { checked: 15, broken: [], notChecked: [parameterized, ...hidden] } }
+  for (const user of [undefined, capped, cached, nulls]) expect(await json(['check'], { user })).toMatchObject(healthy)
 
   const readonly = await createUser('readonly', 'readonly = 1', all)
   const { ok, views } = await json(['check'], { user: readonly })
-  expect([ok, views.checked, views.broken, views.notChecked.length]).toEqual([true, 0, [], 17])
+  expect([ok, views.checked, views.broken, views.notChecked.length]).toEqual([true, 0, [], 18])
   expect(views.notChecked[0]).toEqual({ view: `${database}.all_events`, reason: 'settings_locked', error: expect.stringContaining('readonly = 2') })
   expect((await run(['check'], { user: readonly })).match(/settings_locked/g)).toHaveLength(1)
   expect((await json(['check', '--only-views'], { user: readonly, exitCode: 1 })).error.message).toContain('readonly = 2')
 
   const own = await json(['check'], { user: await createUser('basic', '', basic) })
-  expect(own).toMatchObject({ ok: true, views: { checked: 12, broken: [] } })
+  expect(own).toMatchObject({ ok: true, views: { checked: 13, broken: [] } })
   expect(own.views.notChecked).toMatchObject([
     parameterized,
     { view: `${database}.from_dictionary`, reason: 'access_denied', error: expect.stringContaining('dictGet') },
@@ -157,7 +160,7 @@ test('a healthy project passes without a check config for every kind of user', a
   expect(narrow.views.notChecked).toContainEqual({ view: `${database}.days`, reason: 'access_denied', error: expect.any(String) })
 
   await migrate(DAY_REMOVED)
-  expect((await json(['check'], { user: capped, exitCode: 1 })).views.broken).toHaveLength(8)
+  expect((await json(['check'], { user: capped, exitCode: 1 })).views.broken).toHaveLength(9)
 }, 180_000)
 
 test('a project without views passes', async () => {
@@ -177,7 +180,7 @@ test('--only-views passes despite pending migrations and drift, and finds a targ
   const { database, dir, json } = await createProject()
   await writeFile(join(dir, 'chkit/migrations/29990101000000_pending.sql'), 'SELECT 1;\n')
   await db.command(`ALTER TABLE ${database}.source ADD COLUMN extra UInt8`)
-  expect(await json(['check', '--only-views'])).toMatchObject({ ok: true, views: { checked: 14, broken: [] } })
+  expect(await json(['check', '--only-views'])).toMatchObject({ ok: true, views: { checked: 15, broken: [] } })
   expect((await json(['check'], { exitCode: 1 })).failedChecks).toEqual(['pending_migrations', 'schema_drift'])
 
   await db.command(`ALTER TABLE ${database}.target RENAME COLUMN label TO text`)
@@ -186,4 +189,48 @@ test('--only-views passes despite pending migrations and drift, and finds a targ
     view: `${database}.${name}`,
     error: `Its target ${database}.target has no column "label": an insert loses the value, a refresh fails.`,
   })))
+}, 180_000)
+
+test('a materialized view is broken when no insert or refresh can convert its output to the target type', async () => {
+  const { database, run, json, generate } = await createProject(false)
+  const refresh = { every: '1 YEAR', append: true }
+  // The column's type in source and target, the source's new type, a value of it, and the refresh.
+  const cases: Record<string, [string, string, string, object?]> = {
+    array: ['UInt64', 'Array(UInt64)', '[1]'],
+    enum_moved: ["Enum8('a' = 1, 'b' = 2)", "Enum8('b' = 1, 'a' = 2)", "'a'"],
+    enum_more: ["Enum8('a' = 1)", "Enum8('a' = 1, 'b' = 2)", "'a'"],
+    low_cardinality: ['String', 'LowCardinality(Nullable(String))', "'a'"],
+    map: ['Map(String, UInt8)', 'String', "'{}'"],
+    nullable: ['UInt64', 'Nullable(UInt64)', '1'],
+    refresh_array: ['UInt64', 'Array(UInt64)', '[1]', refresh],
+    refresh_nullable: ['UInt64', 'Nullable(UInt64)', 'NULL', refresh],
+    state: ['AggregateFunction(sum, UInt64)', 'AggregateFunction(sum, UInt32)', 'arrayReduce(\'sumState\', [1::UInt32])'],
+    text: ['UInt64', 'String', "'1'"],
+    tuple: ['Tuple(UInt8, String)', 'Tuple(UInt8)', 'tuple(1)'],
+  }
+  await generate(EVENTS, Object.entries(cases).map(([name, [type, , , schedule]]) => `
+  t('${name}_source', [{ name: 'v', type: ${JSON.stringify(type)} }]),
+  t('${name}_target', [{ name: 'v', type: ${JSON.stringify(type)} }]),
+  mv('${name}', 'SELECT id, v FROM ${database}.${name}_source', { to: { database, name: '${name}_target' }, refresh: ${JSON.stringify(schedule)} }),`).join(''))
+  await run(['migrate', '--apply'])
+  expect(await json(['check'])).toMatchObject({ ok: true, views: { checked: 11, broken: [] } })
+
+  const failing: { view: string; error: string }[] = []
+  for (const [name, [type, changed, value, schedule]] of Object.entries(cases)) {
+    const source = `${database}.${name}_source`
+    await db.command(`DROP TABLE ${source} SYNC`)
+    await db.command(`CREATE TABLE ${source} (id UInt64, v ${changed}) ENGINE = MergeTree ORDER BY id`)
+    const write = db.command(`INSERT INTO ${source} SELECT 1, ${value}`)
+      .then(() => schedule && db.command(`SYSTEM REFRESH VIEW ${database}.${name}`))
+      .then(() => schedule && db.command(`SYSTEM WAIT VIEW ${database}.${name}`))
+    if (await write.then(() => false, () => true)) {
+      failing.push({ view: `${database}.${name}`, error: `Its target ${database}.${name}_target cannot store column "v" (${changed} does not convert to ${type}): every insert or refresh fails.` })
+    }
+  }
+  expect(failing.map(({ view }) => view.split('.')[1])).toEqual(['array', 'enum_moved', 'map', 'refresh_array', 'state', 'tuple'])
+
+  // A SELECT may not read a Kafka table, so EXPLAIN fails on this working view.
+  await db.command(`DROP TABLE ${database}.nullable_source SYNC`)
+  await db.command(`CREATE TABLE ${database}.nullable_source (id UInt64, v Nullable(UInt64)) ENGINE = Kafka('kafka:9092', '${database}', '${database}', 'JSONEachRow')`)
+  expect((await json(['check', '--only-views'], { exitCode: 1 })).views).toEqual({ checked: 11, broken: failing, notChecked: [] })
 }, 180_000)
